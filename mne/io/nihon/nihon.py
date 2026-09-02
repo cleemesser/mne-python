@@ -190,10 +190,16 @@ def _read_nihon_v2_channel_block(fid, filesize):
     count in the legacy datablock header is a stub (as low as 1) that
     cannot represent the > 255 channels these files carry.
 
+    The third block also carries its own sample rate (uint32 at +40) and
+    record duration in units of 0.1 s (uint32 at +44), mirroring the
+    ``+0x1A``/``+0x1C`` pair of the legacy datablock header; the
+    file-size-derived sample count is kept as a cross-check by the caller.
+
     Returns
     -------
     v2 : dict | None
-        ``{"n_channels": int, "datastart": int}`` if a structurally valid
+        ``{"n_channels": int, "datastart": int, "channels": list of int,
+        "sfreq": int, "n_samples": int}`` if a structurally valid
         extended-block chain is present, else None.
     """
     fid.seek(0x3EE)
@@ -213,7 +219,23 @@ def _read_nihon_v2_channel_block(fid, filesize):
     datastart = third_block + 72 + n_channels * 10
     if n_channels == 0 or datastart >= filesize:
         return None
-    return {"n_channels": n_channels, "datastart": datastart}
+    fid.seek(third_block + 72)
+    # each channel record is 10 bytes; the index is its first uint16
+    table = np.fromfile(fid, np.uint16, 5 * n_channels)
+    if table.size < 5 * n_channels:
+        return None
+    channels = table[::5].astype(np.int64)
+    fid.seek(third_block + 40)
+    sfreq = int(np.fromfile(fid, np.uint32, 1)[0])
+    fid.seek(third_block + 44)
+    duration = int(np.fromfile(fid, np.uint32, 1)[0])
+    return {
+        "n_channels": n_channels,
+        "datastart": datastart,
+        "channels": channels.tolist(),
+        "sfreq": sfreq,
+        "n_samples": duration * sfreq // 10,
+    }
 
 
 def _read_nihon_header(fname):
@@ -280,31 +302,59 @@ def _read_nihon_header(fname):
                 t_datablock["sfreq"] = sfreq.astype(np.int64)
 
                 t_datablock["n_samples"] = np.int64(t_record_duration * sfreq // 10)
+                t_datablock["datastart"] = t_data_address + 0x27 + (t_n_channels * 10)
                 t_controlblock["datablocks"].append(t_datablock)
             controlblocks.append(t_controlblock)
         header["controlblocks"] = controlblocks
 
         # Some EEG-1200A files keep the real channel table in an extended
-        # block chain, leaving a stub channel count in the legacy header.
-        # Parsing those with the legacy layout silently produces wrong
-        # data (e.g. a one-channel Raw for a 261-channel recording), so
-        # refuse instead of guessing when the two tables disagree.
+        # block chain, leaving a stub channel count (as low as 1) and a
+        # stub duration in the legacy datablock header, with the waveform
+        # data starting after the extended table. Parse such files from
+        # the extended block; refuse only the combinations we cannot
+        # represent faithfully.
         v2 = _read_nihon_v2_channel_block(fid, fname.stat().st_size)
-        if (
-            v2 is not None
-            and controlblocks
-            and controlblocks[0]["datablocks"]
-            and v2["n_channels"] != controlblocks[0]["datablocks"][0]["n_channels"]
-        ):
-            raise NotImplementedError(
-                f"File {fname} uses the Nihon Kohden EEG-1200A extended "
-                f"channel table with {v2['n_channels']} channels, while its "
-                f"legacy datablock header advertises only "
-                f"{controlblocks[0]['datablocks'][0]['n_channels']}. "
-                "Reading it with the legacy layout would silently produce "
-                "incorrect data; the extended (V2) layout is not supported "
-                "by this reader yet."
+        if v2 is not None:
+            n_datablocks = controlblocks[0]["n_datablocks"] if controlblocks else 0
+            if n_datablocks != 1:
+                raise NotImplementedError(
+                    f"File {fname} combines the EEG-1200A extended channel "
+                    f"table with {n_datablocks} datablocks; this layout "
+                    "combination is not supported."
+                )
+            n_rows = (fname.stat().st_size - v2["datastart"]) // (
+                (v2["n_channels"] + 1) * 2
             )
+            remainder = (fname.stat().st_size - v2["datastart"]) % (
+                (v2["n_channels"] + 1) * 2
+            )
+            if v2["n_samples"] == 0 or remainder != 0 or n_rows != v2["n_samples"]:
+                raise ValueError(
+                    f"File {fname} has an extended channel table but its "
+                    f"stored duration ({v2['n_samples']} samples) does not "
+                    f"match the waveform region ({n_rows} samples, "
+                    f"{remainder} bytes left over); the file is truncated, "
+                    "still recording, or uses an unsupported layout."
+                )
+            v2_channels = []
+            for i_ch in v2["channels"]:
+                if i_ch >= len(_chan_labels):  # indices reach 323 on real
+                    _chan_labels.extend(  # files; extend labels as in .21E
+                        ["UNK"] * (i_ch - len(_chan_labels) + 1)
+                    )
+                v2_channels.append(_chan_labels[i_ch])
+            logger.info(
+                f"Reading EEG-1200A extended channel table: "
+                f"{v2['n_channels']} channels, {v2['n_samples']} samples "
+                f"starting at byte {v2['datastart']}"
+            )
+            t_datablock = controlblocks[0]["datablocks"][0]
+            t_datablock["n_channels"] = v2["n_channels"]
+            t_datablock["channels"] = v2_channels
+            t_datablock["sfreq"] = v2["sfreq"]
+            t_datablock["n_samples"] = v2["n_samples"]
+            t_datablock["duration"] = v2["n_samples"] * 10 // v2["sfreq"]
+            t_datablock["datastart"] = v2["datastart"]
 
     # Now check that every data block has the same channels and sfreq
     chans = []
@@ -622,7 +672,7 @@ class RawNihon(BaseRaw):
             datablock = datablocks[start_block]
 
             n_channels = datablock["n_channels"] + 1
-            datastart = datablock["address"] + 0x27 + (datablock["n_channels"] * 10)
+            datastart = datablock["datastart"]
 
             # Compute start offset based on the beginning of the block
             rel_start = start

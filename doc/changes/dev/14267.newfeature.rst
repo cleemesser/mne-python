@@ -1,0 +1,1 @@
+Support for Nihon Kohden EEG-1200A files that store the channel table in the extended-block ("V2") chain, previously mis-parsed as a one-channel recording (now unsupported combinations raise instead of guessing), by `Chris Lee-Messer`_
