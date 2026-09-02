@@ -1,0 +1,1 @@
+Fixed :func:`mne.io.read_raw_nihon` finding only upper-case sibling files (``.21E``, ``.LOG``); it now also locates lower-case ``.21e``/``.log`` so recordings copied between systems no longer silently lose channel names and annotations, by `Chris Lee-Messer`_

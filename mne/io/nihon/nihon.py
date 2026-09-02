@@ -71,15 +71,28 @@ _valid_headers = [
 ]
 
 
+def _sibling(fname, suffix):
+    """Return the sibling file with *suffix*, trying upper then lower case.
+
+    Recordings written by Nihon Kohden software carry sibling extensions in
+    upper case (``FOO.21E``) or lower case (``FOO.21e``) depending on how
+    they were copied between systems. If neither exists, the upper-case
+    path is returned so that "not found" messages cite the canonical name.
+    """
+    upper = fname.with_suffix(suffix)
+    if upper.exists():
+        return upper
+    lower = fname.with_suffix(suffix.lower())
+    return lower if lower.exists() else upper
+
+
 def _read_nihon_metadata(fname):
     metadata = {}
     fname = _ensure_path(fname)
-    pnt_fname = fname.with_suffix(".PNT")
+    pnt_fname = _sibling(fname, ".PNT")
     if not pnt_fname.exists():
-        pnt_fname = fname.with_suffix(".pnt")
-        if not pnt_fname.exists():
-            warn("No PNT file exists. Metadata will be blank")
-            return metadata
+        warn("No PNT file exists. Metadata will be blank")
+        return metadata
     logger.info("Found PNT file, reading metadata.")
     with open(pnt_fname) as fid:
         version = np.fromfile(fid, "|S16", 1).astype("U16")[0]
@@ -139,7 +152,7 @@ _encodings = ("utf-8", "latin1")
 
 def _read_21e_file(fname):
     fname = _ensure_path(fname)
-    e_fname = fname.with_suffix(".21E")
+    e_fname = _sibling(fname, ".21E")
     _chan_labels = [x for x in _default_chan_labels]
     if e_fname.exists():
         # Read the 21E file and update the labels accordingly.
@@ -445,7 +458,7 @@ def _parse_sub_event_log(sub_event_log):
 
 def _read_nihon_annotations(fname, encoding="utf-8"):
     fname = _ensure_path(fname)
-    log_fname = fname.with_suffix(".LOG")
+    log_fname = _sibling(fname, ".LOG")
     if not log_fname.exists():
         warn("No LOG file exists. Annotations will not be read")
         return dict(onset=[], duration=[], description=[])

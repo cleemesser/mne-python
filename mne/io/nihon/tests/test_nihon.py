@@ -3,6 +3,7 @@
 # Copyright the MNE-Python contributors.
 
 import struct
+import warnings
 
 import numpy as np
 import pytest
@@ -240,3 +241,90 @@ def test_nihon_v2_multidatablock_raises(tmp_path, monkeypatch):
     )
     with pytest.raises(NotImplementedError, match="datablocks"):
         read_raw_nihon(fname)
+
+
+def _make_minimal_v1_bytes(n_channels=2, n_samples=100, sfreq=1000):
+    """Build a minimal classic-layout (V1) EEG file, no extended chain.
+
+    Datablock at 0x17FE with a uint8 channel table (uint8 index at +0 +
+    10*k), waveform data after the table: (n_channels + 1) interleaved
+    rows per sample, sign-flipped int16, last row a stub event row.
+    """
+    ctl_address = 0x800
+    datastart = 0x17FE + 0x27 + n_channels * 10
+    data = bytearray(datastart + n_samples * (n_channels + 1) * 2)
+
+    def put(offset, fmt, value):
+        data[offset : offset + struct.calcsize(fmt)] = struct.pack(fmt, value)
+
+    device = b"EEG-1100B V01.00"
+    data[0:16] = device
+    data[0x81 : 0x81 + 16] = device
+    put(0x91, "<B", 1)  # one control block
+    put(0x92, "<I", ctl_address)
+    put(ctl_address + 17, "<B", 1)  # one datablock
+    put(ctl_address + 18, "<I", 0x17FE)
+    put(0x17FE, "<B", 1)  # waveform block signature
+    put(0x17FE + 0x1A, "<H", sfreq)
+    put(0x17FE + 0x1C, "<I", n_samples * 10 // sfreq)
+    put(0x17FE + 0x26, "<B", n_channels)
+    for kk in range(n_channels):
+        put(0x17FE + 0x27 + kk * 10, "<B", kk)
+    samples = np.arange(n_samples)[:, None]
+    cols = np.arange(n_channels + 1)[None, :]
+    sig = ((samples * 17 + cols * 313) % 60001 - 30000).astype("<i2")
+    stored = (sig.astype("<u2") + np.uint16(0x8000)).astype("<u2")
+    data[datastart:] = stored.tobytes()
+    return bytes(data)
+
+
+def _make_minimal_pnt(device=b"EEG-1100B V01.00"):
+    pnt = bytearray(0x60)
+    pnt[0:16] = device
+    pnt[0x40:0x4E] = b"20260902120000"[:14]
+    return bytes(pnt)
+
+
+def _make_minimal_log(device=b"EEG-1100B V01.00"):
+    log = bytearray(0xA0)
+    log[0:16] = device
+    log[0x91] = 0  # zero log blocks
+    return bytes(log)
+
+
+def test_nihon_sibling_case_fallback(tmp_path):
+    """Lowercase .21e/.log/.pnt siblings must be found.
+
+    Sibling lookups were case-sensitive (.21E, .LOG) or inconsistent
+    (.PNT); recordings copied between systems with lowercase extensions
+    silently lost channel names and annotations and warned about the
+    metadata file.
+    """
+    stem = tmp_path / "case"
+    stem.with_suffix(".eeg").write_bytes(_make_minimal_v1_bytes())
+    stem.with_suffix(".pnt").write_bytes(_make_minimal_pnt())
+    stem.with_suffix(".log").write_bytes(_make_minimal_log())
+    stem.with_suffix(".21e").write_text("[ELECTRODE]\n0=AAA\n1=BBB\n", encoding="ascii")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # no "not found" warning may fire
+        raw = read_raw_nihon(stem.with_suffix(".eeg"), preload=True)
+    assert raw.ch_names == ["AAA", "BBB"]  # names came from the .21e
+    assert raw.info["meas_date"].year == 2026  # date came from the .pnt
+    assert raw.get_data().shape == (2, 100)
+
+
+def test_nihon_sibling_uppercase_preferred(tmp_path):
+    """When both cases exist, the upper-case sibling wins."""
+    upper_only = tmp_path / "up.eeg"
+    upper_only.write_bytes(_make_minimal_v1_bytes())
+    (tmp_path / "up.PNT").write_bytes(_make_minimal_pnt())
+    (tmp_path / "up.LOG").write_bytes(_make_minimal_log())
+    (tmp_path / "up.21E").write_text("[ELECTRODE]\n0=UPPER\n1=BBB\n", encoding="ascii")
+    try:
+        (tmp_path / "up.21e").write_text("[ELECTRODE]\n0=lower\n1=BBB\n", "ascii")
+    except FileExistsError:  # case-insensitive filesystem (macOS/Windows)
+        pytest.skip("filesystem is case-insensitive; cannot create both cases")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        raw = read_raw_nihon(upper_only, preload=True)
+    assert raw.ch_names[0] == "UPPER"  # canonical upper case wins
