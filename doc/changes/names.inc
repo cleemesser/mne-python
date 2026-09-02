@@ -72,6 +72,7 @@
 .. _Chetan Gohil: https://github.com/cgohil8
 .. _Chris Bailey: https://github.com/cjayb
 .. _Chris Holdgraf: https://chrisholdgraf.com
+.. _Chris Lee-Messer: https://github.com/leemesserlab
 .. _Chris Mullins: https://crmullins.com
 .. _Christian Brodbeck: https://github.com/christianbrodbeck
 .. _Christian Clauss: https://github.com/cclauss

@@ -1,0 +1,1 @@
+Fix :func:`mne.io.read_raw_nihon` silently mis-parsing Nihon Kohden EEG-1200A files whose channel table lives in the extended-block ("V2") chain, which previously returned a one-channel :class:`~mne.io.Raw` without any error, now raises ``NotImplementedError`` instead, by `Chris Lee-Messer`_

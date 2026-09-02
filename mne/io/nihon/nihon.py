@@ -179,6 +179,43 @@ def _read_21e_file(fname):
     return _chan_labels
 
 
+def _read_nihon_v2_channel_block(fid, filesize):
+    """Read the EEG-1200A extended-block (V2) channel table, if present.
+
+    Some EEG-1200A files store the channel table in a chain of extended
+    blocks: a uint32 at 0x3EE points to the first block, which points on
+    (at +18, then +20) to a third block holding the channel count (uint16
+    at +68) and the channel indices (uint16 at +72, stride 10). The
+    waveform data then starts after that table, while the uint8 channel
+    count in the legacy datablock header is a stub (as low as 1) that
+    cannot represent the > 255 channels these files carry.
+
+    Returns
+    -------
+    v2 : dict | None
+        ``{"n_channels": int, "datastart": int}`` if a structurally valid
+        extended-block chain is present, else None.
+    """
+    fid.seek(0x3EE)
+    ext_block = int(np.fromfile(fid, np.uint32, 1)[0])
+    if not 0 < ext_block < filesize:
+        return None
+    fid.seek(ext_block + 18)
+    second_block = int(np.fromfile(fid, np.uint32, 1)[0])
+    if not 0 < second_block < filesize:
+        return None
+    fid.seek(second_block + 20)
+    third_block = int(np.fromfile(fid, np.uint32, 1)[0])
+    if not 0 < third_block < filesize:
+        return None
+    fid.seek(third_block + 68)
+    n_channels = int(np.fromfile(fid, np.uint16, 1)[0])
+    datastart = third_block + 72 + n_channels * 10
+    if n_channels == 0 or datastart >= filesize:
+        return None
+    return {"n_channels": n_channels, "datastart": datastart}
+
+
 def _read_nihon_header(fname):
     # Read the Nihon Kohden EEG file header
     fname = _ensure_path(fname)
@@ -246,6 +283,28 @@ def _read_nihon_header(fname):
                 t_controlblock["datablocks"].append(t_datablock)
             controlblocks.append(t_controlblock)
         header["controlblocks"] = controlblocks
+
+        # Some EEG-1200A files keep the real channel table in an extended
+        # block chain, leaving a stub channel count in the legacy header.
+        # Parsing those with the legacy layout silently produces wrong
+        # data (e.g. a one-channel Raw for a 261-channel recording), so
+        # refuse instead of guessing when the two tables disagree.
+        v2 = _read_nihon_v2_channel_block(fid, fname.stat().st_size)
+        if (
+            v2 is not None
+            and controlblocks
+            and controlblocks[0]["datablocks"]
+            and v2["n_channels"] != controlblocks[0]["datablocks"][0]["n_channels"]
+        ):
+            raise NotImplementedError(
+                f"File {fname} uses the Nihon Kohden EEG-1200A extended "
+                f"channel table with {v2['n_channels']} channels, while its "
+                f"legacy datablock header advertises only "
+                f"{controlblocks[0]['datablocks'][0]['n_channels']}. "
+                "Reading it with the legacy layout would silently produce "
+                "incorrect data; the extended (V2) layout is not supported "
+                "by this reader yet."
+            )
 
     # Now check that every data block has the same channels and sfreq
     chans = []

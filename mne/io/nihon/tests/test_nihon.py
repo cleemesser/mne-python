@@ -2,6 +2,8 @@
 # License: BSD-3-Clause
 # Copyright the MNE-Python contributors.
 
+import struct
+
 import pytest
 from numpy.testing import assert_allclose
 
@@ -125,3 +127,54 @@ def test_nihon_calibration():
     assert raw.info["sfreq"] == raw_edf.info["sfreq"]
 
     assert_allclose(raw.get_data(), raw_edf.get_data())
+
+
+def _make_minimal_v2_bytes(n_channels=261, n_samples=4, sfreq=1000):
+    """Build a minimal EEG-1200A file with an extended-block (V2) channel table.
+
+    The legacy datablock at 0x17FE advertises 1 channel; the chain
+    0x3EE -> +18 -> +20 carries the real count (uint16 at +68) and index
+    table (uint16 at +72, stride 10), followed by the waveform data.
+    """
+    ctl_address, eb1, eb2, eb3 = 0x800, 0x2000, 0x2400, 0x2800
+    data = bytearray(eb3 + 72 + n_channels * 10 + n_samples * (n_channels + 1) * 2)
+
+    def put(offset, fmt, value):
+        data[offset : offset + struct.calcsize(fmt)] = struct.pack(fmt, value)
+
+    device = b"EEG-1200A V01.00"
+    data[0:16] = device
+    data[0x81 : 0x81 + 16] = device
+    put(0x91, "<B", 1)  # one control block
+    put(0x92, "<I", ctl_address)
+    put(ctl_address + 17, "<B", 1)  # one datablock
+    put(ctl_address + 18, "<I", 0x17FE)
+    put(0x17FE, "<B", 1)  # waveform block signature
+    put(0x17FE + 0x1A, "<H", sfreq)
+    put(0x17FE + 0x1C, "<I", n_samples * 10 // sfreq)
+    put(0x17FE + 0x26, "<B", 1)  # the stub count
+    put(0x3EE, "<I", eb1)
+    put(eb1 + 18, "<I", eb2)
+    put(eb2 + 20, "<I", eb3)
+    put(eb3 + 68, "<H", n_channels)
+    for kk in range(n_channels):
+        put(eb3 + 72 + kk * 10, "<H", kk)
+    return bytes(data)
+
+
+def test_nihon_v2_raises(tmp_path, monkeypatch):
+    """Files with a V2 extended channel table must raise, not mis-parse.
+
+    Regression test for the silent failure where an EEG-1200A file whose
+    real channel table lives in the extended-block chain was parsed with
+    the legacy uint8 stub count, yielding a one-channel Raw. No testing
+    data required.
+    """
+    monkeypatch.setattr(nihon, "_read_21e_file", lambda fname: ["UNK"] * 1024)
+    fname = tmp_path / "V2TEST.EEG"
+    fname.write_bytes(_make_minimal_v2_bytes())
+    with pytest.raises(NotImplementedError, match="extended channel table"):
+        read_raw_nihon(fname)
+    # the same bytes must also trip the low-level header reader
+    with pytest.raises(NotImplementedError, match="extended channel table"):
+        _read_nihon_header(fname)
