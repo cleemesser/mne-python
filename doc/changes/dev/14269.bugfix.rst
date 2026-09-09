@@ -1,0 +1,1 @@
+Fixed :func:`mne.io.read_raw_nihon` choosing a channel's unit by looking its name up in the ``.21E`` electrode table, which returns the wrong electrode when labels are blank or repeated and scaled such channels about 3750x too large; units now follow the electrode index the file stores, by `Chris Lee-Messer`_

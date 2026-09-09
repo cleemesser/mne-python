@@ -113,8 +113,9 @@ def test_nihon_extended_blocks(stem, n_chan, blocks):
         assert_array_equal(
             lazy[:, ends[0] - 5 : ends[1] + 5][0], raw[:, ends[0] - 5 : ends[1] + 5][0]
         )
-    if stem == "DA001000":  # a calibration recording: 50 µV pulses
-        assert_allclose(np.ptp(raw.get_data("U1")), 50e-6, rtol=1e-3)
+    if n_chan == 265:  # a calibration recording: 50 µV pulses on every AC input
+        is_dc = np.array([name.startswith("DC") for name in raw.ch_names])
+        assert_allclose(np.ptp(raw.get_data()[~is_dc], axis=1), 50e-6, rtol=1e-3)
     if stem == "DA001002":  # the generic checks assume one block, unique names
         _test_raw_reader(read_raw_nihon, fname=fname)
 
