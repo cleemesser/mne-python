@@ -1,1 +1,1 @@
-Support for Nihon Kohden EEG-1200A files that store the channel table in the extended-block ("V2") chain, previously mis-parsed as a one-channel recording (now unsupported combinations raise instead of guessing), by `Chris Lee-Messer`_
+Add support in :func:`mne.io.read_raw_nihon` for Nihon Kohden EEG-1200A files that store the channel table in the extended-block ("V2") chain. Before, the reader read these files as a one-channel recording. Layouts that the reader does not support now raise an error instead of a guess, by `Chris Lee-Messer`_

@@ -134,12 +134,13 @@ def test_nihon_calibration():
 def _make_minimal_v2_bytes(n_channels=261, n_samples=50, sfreq=1000, n_datablocks=1):
     """Build a minimal EEG-1200A file with an extended-block (V2) channel table.
 
-    The legacy datablock at 0x17FE is a stub (1 channel, 1.0 s); the chain
-    0x3EE -> +18 -> +20 carries the sample rate (+40) and duration in 0.1 s
-    units (+44), the channel count (uint16 at +68) and index table (uint16
-    at +72, stride 10), and the waveform data starts right after the table:
-    (n_channels + 1) interleaved rows per sample, sign-flipped int16, the
-    last row a stub event row.
+    The legacy datablock at 0x17FE is a stub with 1 channel and 1.0 s of
+    data. The pointer chain 0x3EE -> +18 -> +20 leads to the third block.
+    The third block holds the sample rate (+40), the duration in 0.1 s
+    units (+44), the channel count (uint16 at +68), and the index table
+    (uint16 at +72, stride 10). The waveform data starts right after the
+    table. Each sample is (n_channels + 1) interleaved rows of sign-flipped
+    int16 values, and the last row is a stub event row.
     """
     ctl_address, eb1, eb2, eb3 = 0x800, 0x2000, 0x2400, 0x2800
     datastart = eb3 + 72 + n_channels * 10
@@ -181,7 +182,7 @@ def _v2_labels():
 
 
 def _write_stub_siblings(fname):
-    """Write minimal .PNT / .LOG siblings so reading emits no warnings."""
+    """Write minimal .PNT and .LOG siblings so that the reader emits no warnings."""
     pnt_bytes = bytearray(0x60)
     pnt_bytes[0:16] = b"EEG-1200A V01.00"
     pnt_bytes[0x40:0x4E] = b"20260902120000"[:14]
@@ -193,11 +194,11 @@ def _write_stub_siblings(fname):
 
 
 def test_nihon_v2(tmp_path, monkeypatch):
-    """Read an EEG-1200A file whose channel table lives in the chain.
+    """Read an EEG-1200A file whose channel table is in the extended chain.
 
-    Regression test for the silent failure where such a file was parsed
-    with the legacy uint8 stub count, yielding a one-channel Raw. No
-    testing data required.
+    This is a regression test. Before the fix, the reader used the stub
+    uint8 channel count from the legacy datablock and returned a
+    one-channel Raw with no error. This test needs no testing data.
     """
     monkeypatch.setattr(nihon, "_read_21e_file", lambda fname: _v2_labels())
     fname = tmp_path / "V2TEST.EEG"
@@ -207,7 +208,7 @@ def test_nihon_v2(tmp_path, monkeypatch):
     )
     _write_stub_siblings(fname)
     raw = read_raw_nihon(fname, preload=True)
-    assert len(raw.ch_names) == n_channels  # not 1!
+    assert len(raw.ch_names) == n_channels  # not 1
     assert raw.ch_names == [f"L{i}" for i in range(n_channels)]
     assert raw.info["sfreq"] == 1000
     assert len(raw.times) == n_samples
@@ -228,11 +229,11 @@ def test_nihon_v2(tmp_path, monkeypatch):
 def test_nihon_units_by_electrode_index(tmp_path, monkeypatch):
     """Units follow the stored electrode index, not the channel name.
 
-    The .21E label table is not unique: blank and repeated labels occur in
-    real recordings. A name-based lookup finds the *first* electrode with
-    that name and can therefore assign the wrong unit (uV vs mV, a 1000x
-    error). Here electrode 0 (a uV input) shares its label with electrode
-    42 (a DC input), and electrodes 1 and 2 are blank.
+    Labels in the .21E table are not unique. Blank and repeated labels
+    occur in real recordings. A lookup by name finds the first electrode
+    with that name, so it can assign the wrong unit (uV instead of mV, a
+    1000x error). In this test, electrode 0 (a uV input) has the same
+    label as electrode 42 (a DC input), and electrodes 1 and 2 are blank.
     """
     labels = _v2_labels()
     labels[0] = labels[42] = "DC01"
@@ -256,7 +257,7 @@ def test_nihon_units_by_electrode_index(tmp_path, monkeypatch):
         for ii in range(n_channels)
     ]
     assert_allclose(ranges, want)
-    # and the data are scaled accordingly: uV inputs are 1000x smaller
+    # the data are scaled to match: uV inputs are 1000x smaller
     samples = np.arange(n_samples)[:, None]
     cols = np.arange(n_channels + 1)[None, :]
     dig = (samples * 17 + cols * 313) % 60001 - 30000
@@ -271,7 +272,7 @@ def test_nihon_units_by_electrode_index(tmp_path, monkeypatch):
 
 
 def test_nihon_v2_truncated_raises(tmp_path, monkeypatch):
-    """A V2 tail that disagrees with the stored duration must raise."""
+    """A V2 file whose data length does not match the stored duration must raise."""
     monkeypatch.setattr(nihon, "_read_21e_file", lambda fname: _v2_labels())
     fname = tmp_path / "V2TRUNC.EEG"
     fname.write_bytes(_make_minimal_v2_bytes(n_channels=8, n_samples=100)[:-2])
@@ -280,7 +281,7 @@ def test_nihon_v2_truncated_raises(tmp_path, monkeypatch):
 
 
 def test_nihon_v2_multidatablock_raises(tmp_path, monkeypatch):
-    """V2 extended table + multiple datablocks: unsupported, must not guess."""
+    """A V2 extended table with more than one datablock must raise."""
     monkeypatch.setattr(nihon, "_read_21e_file", lambda fname: _v2_labels())
     fname = tmp_path / "V2MULTI.EEG"
     fname.write_bytes(
@@ -291,11 +292,12 @@ def test_nihon_v2_multidatablock_raises(tmp_path, monkeypatch):
 
 
 def _make_minimal_v1_bytes(n_channels=2, n_samples=100, sfreq=1000):
-    """Build a minimal classic-layout (V1) EEG file, no extended chain.
+    """Build a minimal classic-layout (V1) EEG file with no extended chain.
 
-    Datablock at 0x17FE with a uint8 channel table (uint8 index at +0 +
-    10*k), waveform data after the table: (n_channels + 1) interleaved
-    rows per sample, sign-flipped int16, last row a stub event row.
+    The datablock at 0x17FE holds a uint8 channel table (one uint8 index
+    every 10 bytes). The waveform data starts after the table. Each sample
+    is (n_channels + 1) interleaved rows of sign-flipped int16 values, and
+    the last row is a stub event row.
     """
     ctl_address = 0x800
     datastart = 0x17FE + 0x27 + n_channels * 10
@@ -340,12 +342,12 @@ def _make_minimal_log(device=b"EEG-1100B V01.00"):
 
 
 def test_nihon_sibling_case_fallback(tmp_path):
-    """Lowercase .21e/.log/.pnt siblings must be found.
+    """Lower-case .21e, .log, and .pnt siblings must be found.
 
-    Sibling lookups were case-sensitive (.21E, .LOG) or inconsistent
-    (.PNT); recordings copied between systems with lowercase extensions
-    silently lost channel names and annotations and warned about the
-    metadata file.
+    Before the fix, the lookup for .21E and .LOG was case-sensitive, and
+    the lookup for .PNT was inconsistent. Recordings copied between systems
+    with lower-case extensions lost their channel names and annotations
+    with no warning, and the reader warned about a missing metadata file.
     """
     stem = tmp_path / "case"
     stem.with_suffix(".eeg").write_bytes(_make_minimal_v1_bytes())
@@ -353,7 +355,7 @@ def test_nihon_sibling_case_fallback(tmp_path):
     stem.with_suffix(".log").write_bytes(_make_minimal_log())
     stem.with_suffix(".21e").write_text("[ELECTRODE]\n0=AAA\n1=BBB\n", encoding="ascii")
     with warnings.catch_warnings():
-        warnings.simplefilter("error")  # no "not found" warning may fire
+        warnings.simplefilter("error")  # a "not found" warning must not fire
         raw = read_raw_nihon(stem.with_suffix(".eeg"), preload=True)
     assert raw.ch_names == ["AAA", "BBB"]  # names came from the .21e
     assert raw.info["meas_date"].year == 2026  # date came from the .pnt

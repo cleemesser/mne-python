@@ -72,12 +72,14 @@ _valid_headers = [
 
 
 def _sibling(fname, suffix):
-    """Return the sibling file with *suffix*, trying upper then lower case.
+    """Return the sibling file with *suffix*, in upper case or lower case.
 
-    Recordings written by Nihon Kohden software carry sibling extensions in
-    upper case (``FOO.21E``) or lower case (``FOO.21e``) depending on how
-    they were copied between systems. If neither exists, the upper-case
-    path is returned so that "not found" messages cite the canonical name.
+    A sibling file shares the stem of the ``.EEG`` file and differs only in
+    its extension. The extension is in upper case (``FOO.21E``) or lower
+    case (``FOO.21e``). The case depends on how the files were copied
+    between systems. This function looks for the upper-case name first and
+    then for the lower-case name. If neither exists, it returns the
+    upper-case path so that "not found" messages use the standard name.
     """
     upper = fname.with_suffix(suffix)
     if upper.exists():
@@ -193,9 +195,11 @@ def _read_21e_file(fname):
 
 
 # EEG-1200A extended-block ("V2") layout. A uint32 in the file header points
-# to the first extended block; two more pointers lead to the third block,
-# which holds the real channel table when the legacy datablock's uint8
-# channel count cannot represent the recording (> 255 channels).
+# to the first extended block. A pointer in the first block leads to the
+# second block, and a pointer in the second block leads to the third block.
+# The third block holds the real channel table. Files use this layout when
+# the recording has more than 255 channels, which the uint8 channel count
+# in the legacy datablock cannot hold.
 _V2_EXT_POINTER = 0x3EE  # uint32 in the file header -> first extended block
 _V2_EB2_POINTER = 18  # uint32 in the first block -> second block
 _V2_EB3_POINTER = 20  # uint32 in the second block -> third block
@@ -211,24 +215,24 @@ def _read_nihon_v2_channel_block(fid, filesize):
     """Read the EEG-1200A extended-block (V2) channel table, if present.
 
     Some EEG-1200A files store the channel table in a chain of extended
-    blocks (see the ``_V2_*`` offsets above): the third block holds the
-    channel count and the channel records, whose first uint16 is the
-    electrode index. The waveform data then starts after that table,
-    while the uint8 channel count in the legacy datablock header is a
-    stub (as low as 1) that cannot represent the > 255 channels these
-    files carry.
+    blocks (see the ``_V2_*`` offsets above). The third block holds the
+    channel count and one record per channel. The first uint16 of each
+    record is the electrode index. The waveform data starts right after
+    the channel table. In these files, the uint8 channel count in the
+    legacy datablock header is a stub, often 1. That count cannot hold
+    the more than 255 channels that these files carry.
 
-    The third block also carries its own sample rate and record duration
-    in units of 0.1 s, mirroring the ``+0x1A``/``+0x1C`` pair of the
-    legacy datablock header; the file-size-derived sample count is kept
-    as a cross-check by the caller.
+    The third block also stores its own sample rate and its own record
+    duration in units of 0.1 s. These two fields mirror the ``+0x1A`` and
+    ``+0x1C`` fields of the legacy datablock header. The caller compares
+    the stored duration with the sample count derived from the file size.
 
     Returns
     -------
     v2 : dict | None
         ``{"n_channels": int, "datastart": int, "channels": list of int,
-        "sfreq": int, "n_samples": int}`` if a structurally valid
-        extended-block chain is present, else None.
+        "sfreq": int, "n_samples": int}`` if the file has a valid
+        extended-block chain, else None.
     """
     fid.seek(_V2_EXT_POINTER)
     ext_block = int(np.fromfile(fid, np.uint32, 1)[0])
@@ -339,11 +343,11 @@ def _read_nihon_header(fname):
         header["controlblocks"] = controlblocks
 
         # Some EEG-1200A files keep the real channel table in an extended
-        # block chain, leaving a stub channel count (as low as 1) and a
-        # stub duration in the legacy datablock header, with the waveform
-        # data starting after the extended table. Parse such files from
-        # the extended block; refuse only the combinations we cannot
-        # represent faithfully.
+        # block chain. In these files, the legacy datablock header holds a
+        # stub channel count (as low as 1) and a stub duration, and the
+        # waveform data starts after the extended table. Parse such files
+        # from the extended block. Raise an error only for layouts that
+        # this reader cannot represent faithfully.
         v2 = _read_nihon_v2_channel_block(fid, fname.stat().st_size)
         if v2 is not None:
             n_datablocks = controlblocks[0]["n_datablocks"] if controlblocks else 0
@@ -369,8 +373,8 @@ def _read_nihon_header(fname):
                 )
             v2_channels = []
             for i_ch in v2["channels"]:
-                if i_ch >= len(_chan_labels):  # indices reach 323 on real
-                    _chan_labels.extend(  # files; extend labels as in .21E
+                if i_ch >= len(_chan_labels):  # indices reach 323 on real files
+                    _chan_labels.extend(  # extend the labels as for .21E
                         ["UNK"] * (i_ch - len(_chan_labels) + 1)
                     )
                 v2_channels.append(_chan_labels[i_ch])
@@ -537,11 +541,12 @@ def _map_ch_to_type(ch_name):
 def _map_ch_to_specs(ch_idx):
     """Get the physical range and unit of a channel from its electrode index.
 
-    The index is the channel's position in the ``.21E`` electrode table,
-    which is what the file stores per channel. It is not looked up from the
-    channel name: names in that table are not unique (blank and repeated
-    labels occur in real recordings), so a name-based lookup can return the
-    wrong electrode and hence the wrong unit (a 1000x error).
+    The electrode index is the position of the channel in the ``.21E``
+    electrode table. The file stores this index for each channel. This
+    function does not look up the unit by channel name. Names in that
+    table are not unique, because blank and repeated labels occur in real
+    recordings. A lookup by name can return the wrong electrode, and so
+    the wrong unit, which is a 1000x error.
     """
     unit_mult = 1e-3
     phys_min = -12002.9
@@ -608,7 +613,7 @@ class RawNihon(BaseRaw):
             with info._unlock():
                 info["meas_date"] = metadata["meas_date"]
 
-        # units come from the electrode index, not the (non-unique) name
+        # units come from the electrode index, not the name (names are not unique)
         chs = [_map_ch_to_specs(idx) for idx in header["ch_indices"]]
         cal = np.array([x["cal"] for x in chs], float)[:, np.newaxis]
         offsets = np.array([x["offset"] for x in chs], float)[:, np.newaxis]
