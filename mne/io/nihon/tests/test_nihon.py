@@ -180,6 +180,18 @@ def _v2_labels():
     return [f"L{i}" for i in range(1024)]
 
 
+def _write_stub_siblings(fname):
+    """Write minimal .PNT / .LOG siblings so reading emits no warnings."""
+    pnt_bytes = bytearray(0x60)
+    pnt_bytes[0:16] = b"EEG-1200A V01.00"
+    pnt_bytes[0x40:0x4E] = b"20260902120000"[:14]
+    fname.with_suffix(".PNT").write_bytes(bytes(pnt_bytes))
+    log_bytes = bytearray(0xA0)
+    log_bytes[0:16] = b"EEG-1200A V01.00"
+    log_bytes[0x91] = 0  # zero log blocks
+    fname.with_suffix(".LOG").write_bytes(bytes(log_bytes))
+
+
 def test_nihon_v2(tmp_path, monkeypatch):
     """Read an EEG-1200A file whose channel table lives in the chain.
 
@@ -193,34 +205,69 @@ def test_nihon_v2(tmp_path, monkeypatch):
     fname.write_bytes(
         _make_minimal_v2_bytes(n_channels=n_channels, n_samples=n_samples)
     )
-    pnt = tmp_path / "V2TEST.PNT"
-    pnt_bytes = bytearray(0x60)
-    pnt_bytes[0:16] = b"EEG-1200A V01.00"
-    pnt_bytes[0x40:0x4E] = b"20260902120000"[:14]
-    pnt.write_bytes(bytes(pnt_bytes))
-    log = tmp_path / "V2TEST.LOG"
-    log_bytes = bytearray(0xA0)
-    log_bytes[0:16] = b"EEG-1200A V01.00"
-    log_bytes[0x91] = 0  # zero log blocks
-    log.write_bytes(bytes(log_bytes))
+    _write_stub_siblings(fname)
     raw = read_raw_nihon(fname, preload=True)
     assert len(raw.ch_names) == n_channels  # not 1!
     assert raw.ch_names == [f"L{i}" for i in range(n_channels)]
     assert raw.info["sfreq"] == 1000
     assert len(raw.times) == n_samples
     # decode with the same spec lookup the reader uses, per channel
-    labels_upper = [x.upper() for x in _v2_labels()]
     samples = np.arange(n_samples)[:, None]
     cols = np.arange(n_channels + 1)[None, :]
     dig = (samples * 17 + cols * 313) % 60001 - 30000
     want = np.empty((n_channels, n_samples))
     for ii in range(n_channels):
-        specs = nihon._map_ch_to_specs(f"L{ii}", labels_upper)
+        specs = nihon._map_ch_to_specs(ii)  # the builder stores index ii
         want[ii] = (dig[:, ii] * specs["cal"] + specs["offset"]) * specs["unit"]
     assert_allclose(raw.get_data(), want, atol=1e-12)
     # lazy reading must use the same (extended) data start
     raw_lazy = read_raw_nihon(fname)
     assert_allclose(raw_lazy.get_data(start=10, stop=20), want[:, 10:20], atol=1e-12)
+
+
+def test_nihon_units_by_electrode_index(tmp_path, monkeypatch):
+    """Units follow the stored electrode index, not the channel name.
+
+    The .21E label table is not unique: blank and repeated labels occur in
+    real recordings. A name-based lookup finds the *first* electrode with
+    that name and can therefore assign the wrong unit (uV vs mV, a 1000x
+    error). Here electrode 0 (a uV input) shares its label with electrode
+    42 (a DC input), and electrodes 1 and 2 are blank.
+    """
+    labels = _v2_labels()
+    labels[0] = labels[42] = "DC01"
+    labels[1] = labels[2] = ""
+    monkeypatch.setattr(nihon, "_read_21e_file", lambda fname: labels)
+    fname = tmp_path / "V2UNITS.EEG"
+    n_channels, n_samples = 80, 100
+    fname.write_bytes(
+        _make_minimal_v2_bytes(n_channels=n_channels, n_samples=n_samples)
+    )
+    _write_stub_siblings(fname)
+    with pytest.warns(RuntimeWarning, match="not unique"):
+        raw = read_raw_nihon(fname, preload=True)
+    assert raw.ch_names[:4] == ["DC01-0", "-0", "-1", "L3"]
+    assert raw.ch_names[42] == "DC01-1"
+    uv_range = 3199.902 - -3200
+    mv_range = 12002.56 - -12002.9
+    ranges = [ch["range"] for ch in raw.info["chs"]]
+    want = [
+        mv_range if 42 <= ii <= 73 or ii in (76, 77) else uv_range
+        for ii in range(n_channels)
+    ]
+    assert_allclose(ranges, want)
+    # and the data are scaled accordingly: uV inputs are 1000x smaller
+    samples = np.arange(n_samples)[:, None]
+    cols = np.arange(n_channels + 1)[None, :]
+    dig = (samples * 17 + cols * 313) % 60001 - 30000
+    for ii in (0, 1, 2, 42):
+        specs = nihon._map_ch_to_specs(ii)
+        want_ch = (dig[:, ii] * specs["cal"] + specs["offset"]) * specs["unit"]
+        assert_allclose(raw.get_data(picks=[ii])[0], want_ch, atol=1e-12)
+    assert (
+        np.abs(raw.get_data(picks=[42])).max()
+        > 100 * np.abs(raw.get_data(picks=[0])).max()
+    )
 
 
 def test_nihon_v2_truncated_raises(tmp_path, monkeypatch):

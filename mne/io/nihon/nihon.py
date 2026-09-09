@@ -299,12 +299,15 @@ def _read_nihon_header(fname):
                 t_datablock["n_channels"] = t_n_channels
 
                 t_channels = []
+                t_indices = []
                 for i_ch in range(t_n_channels):
                     fid.seek(t_data_address + 0x27 + (i_ch * 10))
-                    t_idx = np.fromfile(fid, np.uint8, 1)[0]
+                    t_idx = int(np.fromfile(fid, np.uint8, 1)[0])
+                    t_indices.append(t_idx)
                     t_channels.append(_chan_labels[t_idx])
 
                 t_datablock["channels"] = t_channels
+                t_datablock["ch_indices"] = t_indices
 
                 fid.seek(t_data_address + 0x1C)
                 t_record_duration = np.fromfile(fid, np.uint32, 1)[0].astype(np.int64)
@@ -364,6 +367,7 @@ def _read_nihon_header(fname):
             t_datablock = controlblocks[0]["datablocks"][0]
             t_datablock["n_channels"] = v2["n_channels"]
             t_datablock["channels"] = v2_channels
+            t_datablock["ch_indices"] = list(v2["channels"])
             t_datablock["sfreq"] = v2["sfreq"]
             t_datablock["n_samples"] = v2["n_samples"]
             t_datablock["duration"] = v2["n_samples"] * 10 // v2["sfreq"]
@@ -384,6 +388,7 @@ def _read_nihon_header(fname):
         if sfreqs[0] != sfreqs[i_elem]:
             raise ValueError("Sample frequency in datablocks do not match")
     header["ch_names"] = chans[0]
+    header["ch_indices"] = header["controlblocks"][0]["datablocks"][0]["ch_indices"]
     header["sfreq"] = sfreqs[0]
     header["n_samples"] = np.sum(nsamples)
 
@@ -514,17 +519,23 @@ def _map_ch_to_type(ch_name):
     return "eeg"
 
 
-def _map_ch_to_specs(ch_name, chan_labels_upper):
+def _map_ch_to_specs(ch_idx):
+    """Get the physical range and unit of a channel from its electrode index.
+
+    The index is the channel's position in the ``.21E`` electrode table,
+    which is what the file stores per channel. It is not looked up from the
+    channel name: names in that table are not unique (blank and repeated
+    labels occur in real recordings), so a name-based lookup can return the
+    wrong electrode and hence the wrong unit (a 1000x error).
+    """
     unit_mult = 1e-3
     phys_min = -12002.9
     phys_max = 12002.56
     dig_min = -32768
-    if ch_name.upper() in chan_labels_upper:
-        idx = chan_labels_upper.index(ch_name.upper())
-        if (idx < 42 or idx > 73) and idx not in [76, 77]:
-            unit_mult = 1e-6
-            phys_min = -3200
-            phys_max = 3199.902
+    if (ch_idx < 42 or ch_idx > 73) and ch_idx not in [76, 77]:
+        unit_mult = 1e-6
+        phys_min = -3200
+        phys_max = 3199.902
     t_range = phys_max - phys_min
     cal = t_range / 65535
     offset = phys_min - (dig_min * cal)
@@ -566,9 +577,7 @@ class RawNihon(BaseRaw):
         data_name = fname.name
         logger.info(f"Loading {data_name}")
 
-        # chan_labels are electrode codes defined in the .21E file.
-        # It is not the same as header["ch_names"].
-        header, chan_labels = _read_nihon_header(fname)
+        header, _ = _read_nihon_header(fname)
         metadata = _read_nihon_metadata(fname)
 
         # n_chan = len(header['ch_names']) + 1
@@ -584,15 +593,11 @@ class RawNihon(BaseRaw):
             with info._unlock():
                 info["meas_date"] = metadata["meas_date"]
 
-        chan_labels_upper = [x.upper() for x in chan_labels]
-        chs = {x: _map_ch_to_specs(x, chan_labels_upper) for x in info["ch_names"]}
-        cal = np.array([chs[x]["cal"] for x in info["ch_names"]], float)[:, np.newaxis]
-        offsets = np.array([chs[x]["offset"] for x in info["ch_names"]], float)[
-            :, np.newaxis
-        ]
-        gains = np.array([chs[x]["unit"] for x in info["ch_names"]], float)[
-            :, np.newaxis
-        ]
+        # units come from the electrode index, not the (non-unique) name
+        chs = [_map_ch_to_specs(idx) for idx in header["ch_indices"]]
+        cal = np.array([x["cal"] for x in chs], float)[:, np.newaxis]
+        offsets = np.array([x["offset"] for x in chs], float)[:, np.newaxis]
+        gains = np.array([x["unit"] for x in chs], float)[:, np.newaxis]
 
         raw_extras = dict(cal=cal, offsets=offsets, gains=gains, header=header)
         # Cache-sized blocks are 1.8x faster on a 106 MB file.
@@ -600,8 +605,8 @@ class RawNihon(BaseRaw):
             datablock["max_block_samples"] = max(
                 1, 1024**2 // 2 // (datablock["n_channels"] + 1)
             )
-        for i_ch, ch_name in enumerate(info["ch_names"]):
-            t_range = chs[ch_name]["phys_max"] - chs[ch_name]["phys_min"]
+        for i_ch, t_chs in enumerate(chs):
+            t_range = t_chs["phys_max"] - t_chs["phys_min"]
             info["chs"][i_ch]["range"] = t_range
             info["chs"][i_ch]["cal"] = 1 / t_range
 
