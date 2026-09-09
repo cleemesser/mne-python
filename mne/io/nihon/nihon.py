@@ -192,21 +192,36 @@ def _read_21e_file(fname):
     return _chan_labels
 
 
+# EEG-1200A extended-block ("V2") layout. A uint32 in the file header points
+# to the first extended block; two more pointers lead to the third block,
+# which holds the real channel table when the legacy datablock's uint8
+# channel count cannot represent the recording (> 255 channels).
+_V2_EXT_POINTER = 0x3EE  # uint32 in the file header -> first extended block
+_V2_EB2_POINTER = 18  # uint32 in the first block -> second block
+_V2_EB3_POINTER = 20  # uint32 in the second block -> third block
+_V2_SFREQ = 40  # uint32 in the third block: sampling rate (Hz)
+_V2_DURATION = 44  # uint32 in the third block: record duration (0.1 s)
+_V2_N_CHANNELS = 68  # uint16 in the third block: number of signal channels
+_V2_CHAN_TABLE = 72  # channel records start here in the third block
+_CHAN_RECORD_SIZE = 10  # bytes per channel record (V1 and V2 alike)
+_V2_CHAN_RECORD_U16 = _CHAN_RECORD_SIZE // 2  # uint16 words per record
+
+
 def _read_nihon_v2_channel_block(fid, filesize):
     """Read the EEG-1200A extended-block (V2) channel table, if present.
 
     Some EEG-1200A files store the channel table in a chain of extended
-    blocks: a uint32 at 0x3EE points to the first block, which points on
-    (at +18, then +20) to a third block holding the channel count (uint16
-    at +68) and the channel indices (uint16 at +72, stride 10). The
-    waveform data then starts after that table, while the uint8 channel
-    count in the legacy datablock header is a stub (as low as 1) that
-    cannot represent the > 255 channels these files carry.
+    blocks (see the ``_V2_*`` offsets above): the third block holds the
+    channel count and the channel records, whose first uint16 is the
+    electrode index. The waveform data then starts after that table,
+    while the uint8 channel count in the legacy datablock header is a
+    stub (as low as 1) that cannot represent the > 255 channels these
+    files carry.
 
-    The third block also carries its own sample rate (uint32 at +40) and
-    record duration in units of 0.1 s (uint32 at +44), mirroring the
-    ``+0x1A``/``+0x1C`` pair of the legacy datablock header; the
-    file-size-derived sample count is kept as a cross-check by the caller.
+    The third block also carries its own sample rate and record duration
+    in units of 0.1 s, mirroring the ``+0x1A``/``+0x1C`` pair of the
+    legacy datablock header; the file-size-derived sample count is kept
+    as a cross-check by the caller.
 
     Returns
     -------
@@ -215,32 +230,32 @@ def _read_nihon_v2_channel_block(fid, filesize):
         "sfreq": int, "n_samples": int}`` if a structurally valid
         extended-block chain is present, else None.
     """
-    fid.seek(0x3EE)
+    fid.seek(_V2_EXT_POINTER)
     ext_block = int(np.fromfile(fid, np.uint32, 1)[0])
     if not 0 < ext_block < filesize:
         return None
-    fid.seek(ext_block + 18)
+    fid.seek(ext_block + _V2_EB2_POINTER)
     second_block = int(np.fromfile(fid, np.uint32, 1)[0])
     if not 0 < second_block < filesize:
         return None
-    fid.seek(second_block + 20)
+    fid.seek(second_block + _V2_EB3_POINTER)
     third_block = int(np.fromfile(fid, np.uint32, 1)[0])
     if not 0 < third_block < filesize:
         return None
-    fid.seek(third_block + 68)
+    fid.seek(third_block + _V2_N_CHANNELS)
     n_channels = int(np.fromfile(fid, np.uint16, 1)[0])
-    datastart = third_block + 72 + n_channels * 10
+    datastart = third_block + _V2_CHAN_TABLE + n_channels * _CHAN_RECORD_SIZE
     if n_channels == 0 or datastart >= filesize:
         return None
-    fid.seek(third_block + 72)
-    # each channel record is 10 bytes; the index is its first uint16
-    table = np.fromfile(fid, np.uint16, 5 * n_channels)
-    if table.size < 5 * n_channels:
+    fid.seek(third_block + _V2_CHAN_TABLE)
+    # the electrode index is the first uint16 of each channel record
+    table = np.fromfile(fid, np.uint16, _V2_CHAN_RECORD_U16 * n_channels)
+    if table.size < _V2_CHAN_RECORD_U16 * n_channels:
         return None
-    channels = table[::5].astype(np.int64)
-    fid.seek(third_block + 40)
+    channels = table[::_V2_CHAN_RECORD_U16].astype(np.int64)
+    fid.seek(third_block + _V2_SFREQ)
     sfreq = int(np.fromfile(fid, np.uint32, 1)[0])
-    fid.seek(third_block + 44)
+    fid.seek(third_block + _V2_DURATION)
     duration = int(np.fromfile(fid, np.uint32, 1)[0])
     return {
         "n_channels": n_channels,
