@@ -7,7 +7,7 @@ import warnings
 
 import numpy as np
 import pytest
-from numpy.testing import assert_allclose
+from numpy.testing import assert_allclose, assert_array_equal
 
 from mne.datasets import testing
 from mne.io import read_raw_edf, read_raw_nihon
@@ -131,20 +131,29 @@ def test_nihon_calibration():
     assert_allclose(raw.get_data(), raw_edf.get_data())
 
 
-def _make_minimal_v2_bytes(n_channels=261, n_samples=50, sfreq=1000, n_datablocks=1):
+def _make_minimal_v2_bytes(
+    n_channels=261, n_samples=50, sfreq=1000, n_datablocks=1, n_waveform_blocks=1
+):
     """Build a minimal EEG-1200A file with an extended-block (V2) channel table.
 
     The legacy datablock at 0x17FE is a stub with 1 channel and 1.0 s of
-    data. The pointer chain 0x3EE -> +18 -> +20 leads to the third block.
-    The third block holds the sample rate (+40), the duration in 0.1 s
-    units (+44), the channel count (uint16 at +68), and the index table
-    (uint16 at +72, stride 10). The waveform data starts right after the
-    table. Each sample is (n_channels + 1) interleaved rows of sign-flipped
-    int16 values, and the last row is a stub event row.
+    data. The pointer chain 0x3EE -> +18 leads to the second block. The
+    second block holds a waveform-block count (uint8 at +17) and one
+    24-byte record per block from +20 on, whose uint32 at +0 points to a
+    third block. A third block holds the sample rate (+40), the duration in
+    0.1 s units (+44), the channel count (uint16 at +68), and the index
+    table (uint16 at +72, stride 10). Its waveform data starts right after
+    the table, so the next third block begins where that data ends. Each
+    sample is (n_channels + 1) interleaved rows of sign-flipped int16
+    values, and the last row is a stub event row.
+
+    ``n_samples`` is per waveform block. The sample values run as one ramp
+    across the blocks, so a file of several blocks holds the same values as
+    one block of ``n_samples * n_waveform_blocks`` samples.
     """
     ctl_address, eb1, eb2, eb3 = 0x800, 0x2000, 0x2400, 0x2800
-    datastart = eb3 + 72 + n_channels * 10
-    data = bytearray(datastart + n_samples * (n_channels + 1) * 2)
+    block_bytes = 72 + n_channels * 10 + n_samples * (n_channels + 1) * 2
+    data = bytearray(eb3 + n_waveform_blocks * block_bytes)
 
     def put(offset, fmt, value):
         data[offset : offset + struct.calcsize(fmt)] = struct.pack(fmt, value)
@@ -162,18 +171,23 @@ def _make_minimal_v2_bytes(n_channels=261, n_samples=50, sfreq=1000, n_datablock
     put(0x17FE + 0x1C, "<I", 10)  # stub duration: 1.0 s
     put(0x17FE + 0x26, "<B", 1)  # stub channel count
     put(0x3EE, "<I", eb1)
+    put(eb1 + 17, "<B", 1)  # one second-block record
     put(eb1 + 18, "<I", eb2)
-    put(eb2 + 20, "<I", eb3)
-    put(eb3 + 40, "<I", sfreq)
-    put(eb3 + 44, "<I", n_samples * 10 // sfreq)
-    put(eb3 + 68, "<H", n_channels)
-    for kk in range(n_channels):
-        put(eb3 + 72 + kk * 10, "<H", kk)
-    samples = np.arange(n_samples)[:, None]
+    put(eb2 + 17, "<B", n_waveform_blocks)
     cols = np.arange(n_channels + 1)[None, :]
-    sig = ((samples * 17 + cols * 313) % 60001 - 30000).astype("<i2")
-    stored = (sig.astype("<u2") + np.uint16(0x8000)).astype("<u2")
-    data[datastart:] = stored.tobytes()
+    for i_block in range(n_waveform_blocks):
+        base = eb3 + i_block * block_bytes
+        put(eb2 + 20 + i_block * 24, "<I", base)
+        put(base + 40, "<I", sfreq)
+        put(base + 44, "<I", n_samples * 10 // sfreq)
+        put(base + 68, "<H", n_channels)
+        for kk in range(n_channels):
+            put(base + 72 + kk * 10, "<H", kk)
+        samples = np.arange(i_block * n_samples, (i_block + 1) * n_samples)[:, None]
+        sig = ((samples * 17 + cols * 313) % 60001 - 30000).astype("<i2")
+        stored = (sig.astype("<u2") + np.uint16(0x8000)).astype("<u2")
+        datastart = base + 72 + n_channels * 10
+        data[datastart : base + block_bytes] = stored.tobytes()
     return bytes(data)
 
 
@@ -288,6 +302,60 @@ def test_nihon_v2_multidatablock_raises(tmp_path, monkeypatch):
         _make_minimal_v2_bytes(n_channels=8, n_samples=100, n_datablocks=2)
     )
     with pytest.raises(NotImplementedError, match="datablocks"):
+        read_raw_nihon(fname)
+
+
+def test_nihon_v2_multiple_waveform_blocks(tmp_path, monkeypatch):
+    """A stop/restart V2 file stores one waveform block per acquisition."""
+    monkeypatch.setattr(nihon, "_read_21e_file", lambda fname: _v2_labels())
+    n_ch, n_per_block = 8, 100
+    one = tmp_path / "V2ONE.EEG"
+    one.write_bytes(_make_minimal_v2_bytes(n_channels=n_ch, n_samples=n_per_block * 3))
+    three = tmp_path / "V2THREE.EEG"
+    three.write_bytes(
+        _make_minimal_v2_bytes(
+            n_channels=n_ch, n_samples=n_per_block, n_waveform_blocks=3
+        )
+    )
+    for fname in (one, three):
+        _write_stub_siblings(fname)
+
+    raw_one = read_raw_nihon(one, preload=True)
+    raw_three = read_raw_nihon(three, preload=True)
+    assert raw_three.n_times == n_per_block * 3
+    # the blocks hold the same samples as the one-block file, in order
+    assert_array_equal(raw_three.get_data(), raw_one.get_data())
+
+    # each seam between blocks is annotated, as it is for V1 datablocks
+    onsets = [
+        annot["onset"]
+        for annot in raw_three.annotations
+        if annot["description"] == "BAD boundary"
+    ]
+    assert_allclose(
+        onsets, [(n_per_block - 0.5) / 1000, (2 * n_per_block - 0.5) / 1000]
+    )
+
+    # a read that crosses a seam must give the same samples as a whole read
+    whole = raw_three.get_data()
+    for start, stop in ((0, 150), (50, 250), (99, 101), (150, 300)):
+        assert_array_equal(
+            raw_three.get_data(start=start, stop=stop), whole[:, start:stop]
+        )
+
+
+def test_nihon_v2_waveform_block_gap_raises(tmp_path, monkeypatch):
+    """A V2 waveform block that does not reach the next block must raise."""
+    monkeypatch.setattr(nihon, "_read_21e_file", lambda fname: _v2_labels())
+    data = bytearray(
+        _make_minimal_v2_bytes(n_channels=8, n_samples=100, n_waveform_blocks=2)
+    )
+    # shorten the first block's stored duration; its region no longer matches
+    struct.pack_into("<I", data, 0x2800 + 44, 5)
+    fname = tmp_path / "V2GAP.EEG"
+    fname.write_bytes(bytes(data))
+    _write_stub_siblings(fname)
+    with pytest.raises(ValueError, match="block 0"):
         read_raw_nihon(fname)
 
 

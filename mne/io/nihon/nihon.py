@@ -196,13 +196,16 @@ def _read_21e_file(fname):
 
 # EEG-1200A extended-block ("V2") layout. A uint32 in the file header points
 # to the first extended block. A pointer in the first block leads to the
-# second block, and a pointer in the second block leads to the third block.
-# The third block holds the real channel table. Files use this layout when
-# the recording has more than 255 channels, which the uint8 channel count
-# in the legacy datablock cannot hold.
+# second block. The second block holds a count and one record per waveform
+# block; each record points to a third block that carries the real channel
+# table. Files use this layout when the recording has more than 255
+# channels, which the uint8 channel count in the legacy datablock cannot
+# hold. A stop/restart session stores one waveform block per acquisition.
 _V2_EXT_POINTER = 0x3EE  # uint32 in the file header -> first extended block
 _V2_EB2_POINTER = 18  # uint32 in the first block -> second block
-_V2_EB3_POINTER = 20  # uint32 in the second block -> third block
+_V2_EB2_N_BLOCKS = 17  # uint8 in the second block: number of waveform blocks
+_V2_EB2_TABLE = 20  # waveform-block records start here in the second block
+_V2_EB2_RECORD_SIZE = 24  # bytes per record; the uint32 at +0 -> third block
 _V2_SFREQ = 40  # uint32 in the third block: sampling rate (Hz)
 _V2_DURATION = 44  # uint32 in the third block: record duration (0.1 s)
 _V2_N_CHANNELS = 68  # uint16 in the third block: number of signal channels
@@ -212,27 +215,33 @@ _V2_CHAN_RECORD_U16 = _CHAN_RECORD_SIZE // 2  # uint16 words per record
 
 
 def _read_nihon_v2_channel_block(fid, filesize):
-    """Read the EEG-1200A extended-block (V2) channel table, if present.
+    """Read the EEG-1200A extended-block (V2) waveform blocks, if present.
 
     Some EEG-1200A files store the channel table in a chain of extended
-    blocks (see the ``_V2_*`` offsets above). The third block holds the
-    channel count and one record per channel. The first uint16 of each
-    record is the electrode index. The waveform data starts right after
-    the channel table. In these files, the uint8 channel count in the
-    legacy datablock header is a stub, often 1. That count cannot hold
-    the more than 255 channels that these files carry.
+    blocks (see the ``_V2_*`` offsets above). The second block holds a
+    uint8 count of waveform blocks and one fixed-size record per block.
+    The uint32 at the start of a record points to a third block, which
+    holds that block's channel count and one record per channel. The first
+    uint16 of each channel record is the electrode index, and the waveform
+    data starts right after the channel table. In these files, the uint8
+    channel count in the legacy datablock header is a stub, often 1. That
+    count cannot hold the more than 255 channels that these files carry.
 
-    The third block also stores its own sample rate and its own record
+    A third block also stores its own sample rate and its own record
     duration in units of 0.1 s. These two fields mirror the ``+0x1A`` and
-    ``+0x1C`` fields of the legacy datablock header. The caller compares
-    the stored duration with the sample count derived from the file size.
+    ``+0x1C`` fields of the legacy datablock header. A recording that the
+    operator stopped and restarted stores one waveform block per
+    acquisition, so the blocks are the V2 equivalent of the V1 datablocks.
+    The caller compares each stored duration with the size of the region
+    that the block occupies.
 
     Returns
     -------
-    v2 : dict | None
-        ``{"n_channels": int, "datastart": int, "channels": list of int,
-        "sfreq": int, "n_samples": int}`` if the file has a valid
-        extended-block chain, else None.
+    blocks : list of dict | None
+        One dict per waveform block, in file order, with the keys
+        ``block_start``, ``n_channels``, ``datastart``, ``channels``,
+        ``sfreq`` and ``n_samples``. None if the file has no valid
+        extended-block chain.
     """
     fid.seek(_V2_EXT_POINTER)
     ext_block = int(np.fromfile(fid, np.uint32, 1)[0])
@@ -242,32 +251,41 @@ def _read_nihon_v2_channel_block(fid, filesize):
     second_block = int(np.fromfile(fid, np.uint32, 1)[0])
     if not 0 < second_block < filesize:
         return None
-    fid.seek(second_block + _V2_EB3_POINTER)
-    third_block = int(np.fromfile(fid, np.uint32, 1)[0])
-    if not 0 < third_block < filesize:
+    fid.seek(second_block + _V2_EB2_N_BLOCKS)
+    n_blocks = int(np.fromfile(fid, np.uint8, 1)[0])
+    if n_blocks == 0:
         return None
-    fid.seek(third_block + _V2_N_CHANNELS)
-    n_channels = int(np.fromfile(fid, np.uint16, 1)[0])
-    datastart = third_block + _V2_CHAN_TABLE + n_channels * _CHAN_RECORD_SIZE
-    if n_channels == 0 or datastart >= filesize:
-        return None
-    fid.seek(third_block + _V2_CHAN_TABLE)
-    # the electrode index is the first uint16 of each channel record
-    table = np.fromfile(fid, np.uint16, _V2_CHAN_RECORD_U16 * n_channels)
-    if table.size < _V2_CHAN_RECORD_U16 * n_channels:
-        return None
-    channels = table[::_V2_CHAN_RECORD_U16].astype(np.int64)
-    fid.seek(third_block + _V2_SFREQ)
-    sfreq = int(np.fromfile(fid, np.uint32, 1)[0])
-    fid.seek(third_block + _V2_DURATION)
-    duration = int(np.fromfile(fid, np.uint32, 1)[0])
-    return {
-        "n_channels": n_channels,
-        "datastart": datastart,
-        "channels": channels.tolist(),
-        "sfreq": sfreq,
-        "n_samples": duration * sfreq // 10,
-    }
+    blocks = []
+    for i_block in range(n_blocks):
+        fid.seek(second_block + _V2_EB2_TABLE + i_block * _V2_EB2_RECORD_SIZE)
+        third_block = int(np.fromfile(fid, np.uint32, 1)[0])
+        if not 0 < third_block < filesize:
+            return None
+        fid.seek(third_block + _V2_N_CHANNELS)
+        n_channels = int(np.fromfile(fid, np.uint16, 1)[0])
+        datastart = third_block + _V2_CHAN_TABLE + n_channels * _CHAN_RECORD_SIZE
+        if n_channels == 0 or datastart >= filesize:
+            return None
+        fid.seek(third_block + _V2_CHAN_TABLE)
+        # the electrode index is the first uint16 of each channel record
+        table = np.fromfile(fid, np.uint16, _V2_CHAN_RECORD_U16 * n_channels)
+        if table.size < _V2_CHAN_RECORD_U16 * n_channels:
+            return None
+        fid.seek(third_block + _V2_SFREQ)
+        sfreq = int(np.fromfile(fid, np.uint32, 1)[0])
+        fid.seek(third_block + _V2_DURATION)
+        duration = int(np.fromfile(fid, np.uint32, 1)[0])
+        blocks.append(
+            {
+                "block_start": third_block,
+                "n_channels": n_channels,
+                "datastart": datastart,
+                "channels": table[::_V2_CHAN_RECORD_U16].astype(np.int64).tolist(),
+                "sfreq": sfreq,
+                "n_samples": duration * sfreq // 10,
+            }
+        )
+    return blocks
 
 
 def _read_nihon_header(fname):
@@ -348,7 +366,8 @@ def _read_nihon_header(fname):
         # waveform data starts after the extended table. Parse such files
         # from the extended block. Raise an error only for layouts that
         # this reader cannot represent faithfully.
-        v2 = _read_nihon_v2_channel_block(fid, fname.stat().st_size)
+        filesize = fname.stat().st_size
+        v2 = _read_nihon_v2_channel_block(fid, filesize)
         if v2 is not None:
             n_datablocks = controlblocks[0]["n_datablocks"] if controlblocks else 0
             if n_datablocks != 1:
@@ -357,40 +376,57 @@ def _read_nihon_header(fname):
                     f"table with {n_datablocks} datablocks; this layout "
                     "combination is not supported."
                 )
-            n_rows = (fname.stat().st_size - v2["datastart"]) // (
-                (v2["n_channels"] + 1) * 2
-            )
-            remainder = (fname.stat().st_size - v2["datastart"]) % (
-                (v2["n_channels"] + 1) * 2
-            )
-            if v2["n_samples"] == 0 or remainder != 0 or n_rows != v2["n_samples"]:
-                raise ValueError(
-                    f"File {fname} has an extended channel table but its "
-                    f"stored duration ({v2['n_samples']} samples) does not "
-                    f"match the waveform region ({n_rows} samples, "
-                    f"{remainder} bytes left over); the file is truncated, "
-                    "still recording, or uses an unsupported layout."
+            stub = controlblocks[0]["datablocks"][0]
+            datablocks = []
+            for i_block, t_v2 in enumerate(v2):
+                # a block's samples run up to the next block's header, or to
+                # the end of the file for the last block
+                end = (
+                    v2[i_block + 1]["block_start"]
+                    if i_block + 1 < len(v2)
+                    else filesize
                 )
-            v2_channels = []
-            for i_ch in v2["channels"]:
-                if i_ch >= len(_chan_labels):  # indices reach 323 on real files
-                    _chan_labels.extend(  # extend the labels as for .21E
-                        ["UNK"] * (i_ch - len(_chan_labels) + 1)
+                n_rows, remainder = divmod(
+                    end - t_v2["datastart"], (t_v2["n_channels"] + 1) * 2
+                )
+                if (
+                    t_v2["n_samples"] == 0
+                    or remainder != 0
+                    or n_rows != t_v2["n_samples"]
+                ):
+                    raise ValueError(
+                        f"File {fname} has an extended channel table but the "
+                        f"stored duration of block {i_block} "
+                        f"({t_v2['n_samples']} samples) does not match its "
+                        f"waveform region ({n_rows} samples, {remainder} "
+                        "bytes left over); the file is truncated, still "
+                        "recording, or uses an unsupported layout."
                     )
-                v2_channels.append(_chan_labels[i_ch])
+                v2_channels = []
+                for i_ch in t_v2["channels"]:
+                    if i_ch >= len(_chan_labels):  # indices reach 323 on real files
+                        _chan_labels.extend(  # extend the labels as for .21E
+                            ["UNK"] * (i_ch - len(_chan_labels) + 1)
+                        )
+                    v2_channels.append(_chan_labels[i_ch])
+                t_datablock = dict(stub)
+                t_datablock["address"] = t_v2["block_start"]
+                t_datablock["n_channels"] = t_v2["n_channels"]
+                t_datablock["channels"] = v2_channels
+                t_datablock["ch_indices"] = list(t_v2["channels"])
+                t_datablock["sfreq"] = t_v2["sfreq"]
+                t_datablock["n_samples"] = t_v2["n_samples"]
+                t_datablock["duration"] = t_v2["n_samples"] * 10 // t_v2["sfreq"]
+                t_datablock["datastart"] = t_v2["datastart"]
+                datablocks.append(t_datablock)
+            controlblocks[0]["datablocks"] = datablocks
+            controlblocks[0]["n_datablocks"] = len(datablocks)
             logger.info(
                 f"Reading EEG-1200A extended channel table: "
-                f"{v2['n_channels']} channels, {v2['n_samples']} samples "
-                f"starting at byte {v2['datastart']}"
+                f"{len(datablocks)} waveform block(s), "
+                f"{datablocks[0]['n_channels']} channels, "
+                f"{sum(t['n_samples'] for t in datablocks)} samples"
             )
-            t_datablock = controlblocks[0]["datablocks"][0]
-            t_datablock["n_channels"] = v2["n_channels"]
-            t_datablock["channels"] = v2_channels
-            t_datablock["ch_indices"] = list(v2["channels"])
-            t_datablock["sfreq"] = v2["sfreq"]
-            t_datablock["n_samples"] = v2["n_samples"]
-            t_datablock["duration"] = v2["n_samples"] * 10 // v2["sfreq"]
-            t_datablock["datastart"] = v2["datastart"]
 
     # Now check that every data block has the same channels and sfreq
     chans = []
