@@ -1,0 +1,1 @@
+Fix :func:`mne.io.read_raw_nihon` so that reading a sample range that crosses a datablock boundary returns the right samples. Before, a recording split into several datablocks raised ``AssertionError`` or ``RecursionError`` on such a read, because the loop over the blocks compared a block to a block index and never stopped at the end of the request, by `Chris Lee-Messer`_

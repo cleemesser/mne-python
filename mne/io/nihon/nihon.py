@@ -679,17 +679,14 @@ class RawNihon(BaseRaw):
         stop_block = np.where(stop <= ends)[0][0]
 
         if start_block != stop_block:
-            # Recursive call for each block independently
+            # Recursive call for each block independently. `ends` holds the
+            # absolute sample index one past each block, so a block supplies
+            # samples up to its own end or to the end of the request,
+            # whichever comes first.
             new_start = start
             sample_start = 0
             for t_block_idx in range(start_block, stop_block + 1):
-                t_block = datablocks[t_block_idx]
-                if t_block == stop_block:
-                    # If its the last block, we stop on the last sample to read
-                    new_stop = stop
-                else:
-                    # Otherwise, stop on the last sample of the block
-                    new_stop = t_block["n_samples"] + new_start
+                new_stop = min(stop, int(ends[t_block_idx]))
                 samples_to_read = new_stop - new_start
                 sample_stop = sample_start + samples_to_read
 
